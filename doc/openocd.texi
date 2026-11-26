@@ -2795,6 +2795,32 @@ from them and send it to the adapter. The first 4 bytes of the adapter response
 are logged.
 See @url{https://arm-software.github.io/CMSIS_5/DAP/html/group__DAP__Commands__gr.html}
 @end deffn
+
+@deffn {Command} {cmsis-dap kitprog3 acquire} [@option{target} [@option{mode} [attempts]]]
+Infineon (Cypress) KitProg3 and MiniProg4 adapters only. Acquire the target
+using the adapter's vendor-specific sequence, which halts the CPU in system ROM
+before user code runs. This is needed to reliably halt PSoC devices whose user
+code disables SWD or enters a low-power mode, and to halt newer PSoC 4 families
+out of reset. Requires the SWD transport.
+
+@option{target} is one of @option{psoc4}, @option{psoc5}, @option{psoc6},
+@option{tvii}, @option{cyw20829}, @option{psoc3} or @option{auto}
+(default). @option{mode} is one of @option{reset} (default), @option{power_cycle}
+or @option{idle}. @var{attempts} defaults to 3.
+
+The PSoC 4 configuration (@file{target/psoc4.cfg}) uses this command
+automatically for @command{reset halt} and @command{reset init} when a KitProg3
+is detected.
+@end deffn
+
+@deffn {Command} {cmsis-dap kitprog3 power} [@option{on}|@option{off}|millivolts]
+Infineon (Cypress) KitProg3 and MiniProg4 adapters only. Without an argument,
+display the measured target voltage and the state of the adapter's target power
+supply. Otherwise switch the supply on or off, or set it to the given voltage in
+millivolts if the kit supports a variable supply. Not all kits have a
+switchable target supply; on those, switching fails. A MiniProg4 refuses to
+power a target that is already powered externally; a KitProg3 does not check.
+@end deffn
 @end deffn
 
 @deffn {Interface Driver} {dummy}

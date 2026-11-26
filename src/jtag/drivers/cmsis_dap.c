@@ -29,6 +29,7 @@
 
 #include <transport/transport.h>
 #include "helper/replacements.h"
+#include <helper/nvp.h>
 #include <jtag/adapter.h>
 #include <jtag/swd.h>
 #include <jtag/interface.h>
@@ -212,8 +213,27 @@ static bool cmsis_dap_quirk_mode;  /* enable expensive workarounds */
 #define DAP_SWO_STATUS_STREAM_ERROR_MASK     BIT(6)
 #define DAP_SWO_STATUS_BUFFER_OVERRUN_MASK   BIT(7)
 
-/* CMSIS-DAP Vendor Commands
- * None as yet... */
+/* CMSIS-DAP Vendor Commands */
+
+/* Infineon (Cypress) KitProg3 / MiniProg4 */
+#define CMD_KITPROG3_INFO            0x80
+#define CMD_KITPROG3_POWER           0x84
+#define CMD_KITPROG3_ACQUIRE         0x85
+#define CMD_KITPROG3_CAPS            0x90
+
+#define KITPROG3_STAT_SUCCESS        0x00
+#define KITPROG3_STAT_WAIT           0x01
+
+#define KITPROG3_POWER_SET           0x10
+#define KITPROG3_POWER_GET           0x11
+#define KITPROG3_POWER_OFF           0x00
+#define KITPROG3_POWER_ON            0x01
+#define KITPROG3_POWER_VOLT_SET      0x02
+
+#define KITPROG3_ACQUIRE_PASS        0x01
+
+#define KITPROG3_CAPS_POWER_SWITCH   0x10
+#define KITPROG3_CAPS_VOLTAGE_MEAS   0x20
 
 static const char * const info_caps_str[INFO_CAPS__NUM_CAPS] = {
 	"SWD supported",
@@ -2359,6 +2379,234 @@ COMMAND_HANDLER(cmsis_dap_handle_quirk_command)
 	return ERROR_OK;
 }
 
+/* Check once that the adapter speaks the KitProg3 vendor protocol, so vendor
+ * commands are never sent to other CMSIS-DAP adapters by mistake */
+static int cmsis_dap_kitprog3_check(void)
+{
+	static bool checked;
+	static bool is_kitprog3;
+
+	if (checked)
+		return is_kitprog3 ? ERROR_OK : ERROR_NOT_IMPLEMENTED;
+
+	uint8_t *command = cmsis_dap_handle->command;
+	command[0] = CMD_KITPROG3_INFO;
+
+	int retval = cmsis_dap_xfer(cmsis_dap_handle, 1, 12);
+	if (retval != ERROR_OK && retval != ERROR_NOT_IMPLEMENTED &&
+			retval != ERROR_JTAG_DEVICE_ERROR)
+		return retval;
+
+	uint8_t *resp = cmsis_dap_handle->response;
+	checked = true;
+	is_kitprog3 = retval == ERROR_OK && resp[1] == KITPROG3_STAT_SUCCESS;
+	if (!is_kitprog3) {
+		LOG_DEBUG("CMSIS-DAP adapter is not a KitProg3");
+		return ERROR_NOT_IMPLEMENTED;
+	}
+
+	LOG_INFO("KitProg3 firmware %" PRIu8 ".%" PRIu8 ".%" PRIu16
+		", hardware ID 0x%02" PRIx8 ", protocol %" PRIu8 ".%" PRIu8,
+		resp[2], resp[4], le_to_h_u16(&resp[10]), resp[6], resp[8], resp[9]);
+
+	return ERROR_OK;
+}
+
+static const struct nvp nvp_kitprog3_acquire_targets[] = {
+	{ .name = "psoc4",    .value = 0x00 },
+	{ .name = "psoc5",    .value = 0x01 },
+	{ .name = "psoc6",    .value = 0x02 },
+	{ .name = "tvii",     .value = 0x03 },
+	{ .name = "cyw20829", .value = 0x04 },
+	{ .name = "psoc3",    .value = 0x05 },
+	{ .name = "auto",     .value = 0xff },
+	{ .name = NULL,       .value = -1 },
+};
+
+static const struct nvp nvp_kitprog3_acquire_modes[] = {
+	{ .name = "reset",       .value = 0x00 },
+	{ .name = "power_cycle", .value = 0x01 },
+	{ .name = "idle",        .value = 0x02 },
+	{ .name = NULL,          .value = -1 },
+};
+
+COMMAND_HANDLER(cmsis_dap_handle_kitprog3_acquire_command)
+{
+	const struct nvp *target = nvp_name2value(nvp_kitprog3_acquire_targets, "auto");
+	const struct nvp *mode = nvp_name2value(nvp_kitprog3_acquire_modes, "reset");
+	uint8_t attempts = 3;
+
+	if (CMD_ARGC > 3)
+		return ERROR_COMMAND_SYNTAX_ERROR;
+
+	if (CMD_ARGC > 0) {
+		target = nvp_name2value(nvp_kitprog3_acquire_targets, CMD_ARGV[0]);
+		if (!target->name) {
+			nvp_unknown_command_print(CMD, nvp_kitprog3_acquire_targets, NULL, CMD_ARGV[0]);
+			return ERROR_COMMAND_ARGUMENT_INVALID;
+		}
+	}
+	if (CMD_ARGC > 1) {
+		mode = nvp_name2value(nvp_kitprog3_acquire_modes, CMD_ARGV[1]);
+		if (!mode->name) {
+			nvp_unknown_command_print(CMD, nvp_kitprog3_acquire_modes, NULL, CMD_ARGV[1]);
+			return ERROR_COMMAND_ARGUMENT_INVALID;
+		}
+	}
+	if (CMD_ARGC > 2) {
+		COMMAND_PARSE_NUMBER(u8, CMD_ARGV[2], attempts);
+		if (!attempts)
+			return ERROR_COMMAND_ARGUMENT_INVALID;
+	}
+
+	if (!swd_mode) {
+		command_print(CMD, "KitProg3 acquire requires SWD transport");
+		return ERROR_FAIL;
+	}
+
+	int retval = cmsis_dap_kitprog3_check();
+	if (retval != ERROR_OK) {
+		command_print(CMD, "CMSIS-DAP adapter is not a KitProg3");
+		return retval;
+	}
+
+	uint8_t *command = cmsis_dap_handle->command;
+	command[0] = CMD_KITPROG3_ACQUIRE;
+	command[1] = target->value;
+	command[2] = mode->value;
+	command[3] = attempts;
+
+	retval = cmsis_dap_xfer(cmsis_dap_handle, 4, 2);
+	if (retval != ERROR_OK)
+		return retval;
+
+	/* The adapter sends a "wait" packet roughly every 500 ms while the
+	 * acquire is in progress, followed by the final result */
+	uint8_t *resp = cmsis_dap_handle->response;
+	while (resp[1] == KITPROG3_STAT_WAIT) {
+		retval = cmsis_dap_handle->backend->read(cmsis_dap_handle, TIMEOUT_MS,
+				CMSIS_DAP_BLOCKING);
+		if (retval < 0)
+			return retval;
+		if (retval < 2 || resp[0] != CMD_KITPROG3_ACQUIRE) {
+			LOG_ERROR("KitProg3 acquire: unexpected response");
+			cmsis_dap_flush_read(cmsis_dap_handle);
+			return ERROR_FAIL;
+		}
+	}
+
+	if (resp[1] != KITPROG3_STAT_SUCCESS || resp[2] != KITPROG3_ACQUIRE_PASS) {
+		command_print(CMD, "KitProg3 failed to acquire %s target", target->name);
+		return ERROR_FAIL;
+	}
+
+	LOG_INFO("KitProg3 acquired %s target", target->name);
+	return ERROR_OK;
+}
+
+COMMAND_HANDLER(cmsis_dap_handle_kitprog3_power_command)
+{
+	if (CMD_ARGC > 1)
+		return ERROR_COMMAND_SYNTAX_ERROR;
+
+	int retval = cmsis_dap_kitprog3_check();
+	if (retval != ERROR_OK) {
+		command_print(CMD, "CMSIS-DAP adapter is not a KitProg3");
+		return retval;
+	}
+
+	uint8_t *command = cmsis_dap_handle->command;
+	uint8_t *resp = cmsis_dap_handle->response;
+
+	/* The firmware acknowledges power on/off even on kits without a
+	 * switchable supply, so check the capabilities first */
+	command[0] = CMD_KITPROG3_CAPS;
+	retval = cmsis_dap_xfer(cmsis_dap_handle, 1, 3);
+	if (retval != ERROR_OK)
+		return retval;
+	if (resp[1] != KITPROG3_STAT_SUCCESS) {
+		command_print(CMD, "KitProg3 capabilities read failed");
+		return ERROR_FAIL;
+	}
+	bool has_power_switch = resp[2] & KITPROG3_CAPS_POWER_SWITCH;
+	bool has_voltage_meas = resp[2] & KITPROG3_CAPS_VOLTAGE_MEAS;
+
+	command[0] = CMD_KITPROG3_POWER;
+
+	if (CMD_ARGC == 0) {
+		command[1] = KITPROG3_POWER_GET;
+		retval = cmsis_dap_xfer(cmsis_dap_handle, 2, 8);
+		if (retval != ERROR_OK)
+			return retval;
+		if (resp[1] != KITPROG3_STAT_SUCCESS) {
+			command_print(CMD, "KitProg3 power status read failed");
+			return ERROR_FAIL;
+		}
+
+		if (has_voltage_meas)
+			command_print(CMD, "target voltage: %" PRIu16 " mV", le_to_h_u16(&resp[3]));
+		else
+			command_print(CMD, "target voltage: not measurable by this kit");
+		if (has_power_switch)
+			command_print(CMD, "power supply: %s", resp[2] ? "on" : "off");
+		else
+			command_print(CMD, "power supply: not controllable by this kit");
+		if (resp[7])
+			command_print(CMD, "requested voltage: %" PRIu16 " mV", le_to_h_u16(&resp[5]));
+		return ERROR_OK;
+	}
+
+	if (!has_power_switch) {
+		command_print(CMD, "this KitProg3 cannot control target power");
+		return ERROR_NOT_IMPLEMENTED;
+	}
+
+	uint16_t millivolts = 0;
+	command[1] = KITPROG3_POWER_SET;
+	if (strcmp(CMD_ARGV[0], "on") == 0) {
+		command[2] = KITPROG3_POWER_ON;
+	} else if (strcmp(CMD_ARGV[0], "off") == 0) {
+		command[2] = KITPROG3_POWER_OFF;
+	} else {
+		COMMAND_PARSE_NUMBER(u16, CMD_ARGV[0], millivolts);
+		command[2] = KITPROG3_POWER_VOLT_SET;
+	}
+	h_u16_to_le(&command[3], millivolts);
+
+	retval = cmsis_dap_xfer(cmsis_dap_handle, 5, 2);
+	if (retval != ERROR_OK)
+		return retval;
+
+	if (resp[1] != KITPROG3_STAT_SUCCESS) {
+		/* 0x80: target is powered externally, or voltage not achievable;
+		 * 0xff: this kit cannot regulate the voltage */
+		command_print(CMD, "KitProg3 power %s failed (status 0x%02" PRIx8
+			", reason 0x%02" PRIx8 ")", CMD_ARGV[0], resp[1], resp[2]);
+		return ERROR_FAIL;
+	}
+
+	return ERROR_OK;
+}
+
+static const struct command_registration cmsis_dap_kitprog3_subcommand_handlers[] = {
+	{
+		.name = "acquire",
+		.handler = &cmsis_dap_handle_kitprog3_acquire_command,
+		.mode = COMMAND_EXEC,
+		.help = "acquire the target using the KitProg3 vendor-specific sequence. "
+			"The default is 'auto reset 3'.",
+		.usage = "[(psoc4|psoc5|psoc6|tvii|cyw20829|psoc3|auto) [(reset|power_cycle|idle) [attempts]]]",
+	},
+	{
+		.name = "power",
+		.handler = &cmsis_dap_handle_kitprog3_power_command,
+		.mode = COMMAND_EXEC,
+		.help = "control or show target power supplied by the KitProg3",
+		.usage = "[on|off|millivolts]",
+	},
+	COMMAND_REGISTRATION_DONE
+};
+
 static const struct command_registration cmsis_dap_subcommand_handlers[] = {
 	{
 		.name = "info",
@@ -2387,6 +2635,13 @@ static const struct command_registration cmsis_dap_subcommand_handlers[] = {
 		.mode = COMMAND_ANY,
 		.help = "allow expensive workarounds of known adapter quirks.",
 		.usage = "[enable | disable]",
+	},
+	{
+		.name = "kitprog3",
+		.chain = cmsis_dap_kitprog3_subcommand_handlers,
+		.mode = COMMAND_ANY,
+		.help = "Infineon KitProg3 vendor-specific commands",
+		.usage = "<cmd>",
 	},
 #if BUILD_CMSIS_DAP_USB
 	{
