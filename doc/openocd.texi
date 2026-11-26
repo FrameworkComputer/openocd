@@ -2796,6 +2796,35 @@ are logged.
 See @url{https://arm-software.github.io/CMSIS_5/DAP/html/group__DAP__Commands__gr.html}
 @end deffn
 
+@deffn {Command} {cmsis-dap kitprog3 info}
+Infineon (Cypress) KitProg3 and MiniProg4 adapters only. Display the KitProg3
+firmware version, which the standard CMSIS-DAP firmware version does not
+reflect, the hardware ID and protocol version, and whether the kit can measure,
+switch and adjust the target voltage.
+@end deffn
+
+@deffn {Command} {cmsis-dap kitprog3 acquire_config} [@option{timeout} seconds] [@option{handshake} type] [@option{ap} number]
+Infineon (Cypress) KitProg3 and MiniProg4 adapters only. Set options for
+@command{cmsis-dap kitprog3 acquire}; without arguments, display them.
+Options that are not given keep their value.
+
+@option{timeout} is how long, in seconds, each attempt keeps trying to acquire
+the target, at most 30. Increase it for targets that take long to boot or to
+leave a low-power mode. 0 (default) selects the firmware's default for the
+target type.
+
+@option{handshake} is the SWD connect sequence: @option{default} (chosen by the
+firmware for the target type), @option{line_reset}, @option{no_dormant},
+@option{dormant_short} or @option{dormant_full}.
+
+@option{ap} is the access port used during the acquire sequence, 0 by default.
+
+The adapter keeps these options until it is reset, also across OpenOCD
+sessions, so OpenOCD sends all of them before each acquire, the defaults
+included. Options set by an earlier session or by another tool are therefore
+not used by mistake. This command can be used before @command{init}.
+@end deffn
+
 @deffn {Command} {cmsis-dap kitprog3 acquire} [@option{target} [@option{mode} [attempts]]]
 Infineon (Cypress) KitProg3 and MiniProg4 adapters only. Acquire the target
 using the adapter's vendor-specific sequence, which halts the CPU in system ROM

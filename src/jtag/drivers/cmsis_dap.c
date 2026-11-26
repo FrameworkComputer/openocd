@@ -220,6 +220,7 @@ static bool cmsis_dap_quirk_mode;  /* enable expensive workarounds */
 #define CMD_KITPROG3_POWER           0x84
 #define CMD_KITPROG3_ACQUIRE         0x85
 #define CMD_KITPROG3_CAPS            0x90
+#define CMD_KITPROG3_ACQUIRE_OPTION  0x91
 
 #define KITPROG3_STAT_SUCCESS        0x00
 #define KITPROG3_STAT_WAIT           0x01
@@ -232,8 +233,17 @@ static bool cmsis_dap_quirk_mode;  /* enable expensive workarounds */
 
 #define KITPROG3_ACQUIRE_PASS        0x01
 
+#define KITPROG3_CAPS_I2C            0x01
+#define KITPROG3_CAPS_SPI            0x02
 #define KITPROG3_CAPS_POWER_SWITCH   0x10
 #define KITPROG3_CAPS_VOLTAGE_MEAS   0x20
+#define KITPROG3_CAPS_GPIO           0x40
+#define KITPROG3_CAPS_VOLTAGES_MASK  0x0f
+
+#define KITPROG3_ACQUIRE_OPT_TIMEOUT    0x00
+#define KITPROG3_ACQUIRE_OPT_HANDSHAKE  0x01
+#define KITPROG3_ACQUIRE_OPT_AP         0x02
+#define KITPROG3_ACQUIRE_TIMEOUT_MAX    30
 
 static const char * const info_caps_str[INFO_CAPS__NUM_CAPS] = {
 	"SWD supported",
@@ -2430,6 +2440,154 @@ static const struct nvp nvp_kitprog3_acquire_modes[] = {
 	{ .name = NULL,          .value = -1 },
 };
 
+static const struct nvp nvp_kitprog3_handshakes[] = {
+	{ .name = "default",       .value = 0x00 },
+	{ .name = "line_reset",    .value = 0x01 },
+	{ .name = "no_dormant",    .value = 0x02 },
+	{ .name = "dormant_short", .value = 0x03 },
+	{ .name = "dormant_full",  .value = 0x04 },
+	{ .name = NULL,            .value = -1 },
+};
+
+/* The adapter cannot report its acquire options and keeps them until it is
+ * reset, also across OpenOCD sessions. Keep them here and send all of them,
+ * defaults included, before every acquire so that options left by an earlier
+ * session or another tool are not used by mistake. 0 is the firmware default
+ * for each of them. */
+static struct {
+	uint8_t timeout;
+	uint8_t handshake;
+	uint8_t ap;
+} kitprog3_acquire_options;
+
+static int cmsis_dap_kitprog3_send_acquire_options(void)
+{
+	const uint8_t options[][2] = {
+		{ KITPROG3_ACQUIRE_OPT_TIMEOUT, kitprog3_acquire_options.timeout },
+		{ KITPROG3_ACQUIRE_OPT_HANDSHAKE, kitprog3_acquire_options.handshake },
+		{ KITPROG3_ACQUIRE_OPT_AP, kitprog3_acquire_options.ap },
+	};
+
+	uint8_t *command = cmsis_dap_handle->command;
+	uint8_t *resp = cmsis_dap_handle->response;
+	for (unsigned int i = 0; i < ARRAY_SIZE(options); i++) {
+		command[0] = CMD_KITPROG3_ACQUIRE_OPTION;
+		command[1] = options[i][0];
+		command[2] = options[i][1];
+
+		int retval = cmsis_dap_xfer(cmsis_dap_handle, 3, 2);
+		bool rejected = retval == ERROR_NOT_IMPLEMENTED ||
+			(retval == ERROR_OK && resp[1] != KITPROG3_STAT_SUCCESS);
+
+		/* Firmware without this option can only use the default anyway */
+		if (rejected && !options[i][1]) {
+			LOG_DEBUG("KitProg3 does not support acquire option %" PRIu8,
+				options[i][0]);
+			continue;
+		}
+		if (retval != ERROR_OK)
+			return retval;
+		if (rejected) {
+			LOG_ERROR("KitProg3 rejected acquire option %" PRIu8 " = %" PRIu8,
+				options[i][0], options[i][1]);
+			return ERROR_FAIL;
+		}
+	}
+
+	return ERROR_OK;
+}
+
+COMMAND_HANDLER(cmsis_dap_handle_kitprog3_acquire_config_command)
+{
+	if (CMD_ARGC % 2)
+		return ERROR_COMMAND_SYNTAX_ERROR;
+
+	for (unsigned int i = 0; i < CMD_ARGC; i += 2) {
+		if (strcmp(CMD_ARGV[i], "timeout") == 0) {
+			uint8_t timeout;
+			COMMAND_PARSE_NUMBER(u8, CMD_ARGV[i + 1], timeout);
+			if (timeout > KITPROG3_ACQUIRE_TIMEOUT_MAX) {
+				command_print(CMD, "timeout must be at most %d seconds",
+					KITPROG3_ACQUIRE_TIMEOUT_MAX);
+				return ERROR_COMMAND_ARGUMENT_INVALID;
+			}
+			kitprog3_acquire_options.timeout = timeout;
+		} else if (strcmp(CMD_ARGV[i], "handshake") == 0) {
+			const struct nvp *n = nvp_name2value(nvp_kitprog3_handshakes, CMD_ARGV[i + 1]);
+			if (!n->name) {
+				nvp_unknown_command_print(CMD, nvp_kitprog3_handshakes, NULL, CMD_ARGV[i + 1]);
+				return ERROR_COMMAND_ARGUMENT_INVALID;
+			}
+			kitprog3_acquire_options.handshake = n->value;
+		} else if (strcmp(CMD_ARGV[i], "ap") == 0) {
+			COMMAND_PARSE_NUMBER(u8, CMD_ARGV[i + 1], kitprog3_acquire_options.ap);
+		} else {
+			return ERROR_COMMAND_SYNTAX_ERROR;
+		}
+	}
+
+	if (CMD_ARGC)
+		return ERROR_OK;
+
+	if (kitprog3_acquire_options.timeout)
+		command_print(CMD, "timeout: %" PRIu8 " s", kitprog3_acquire_options.timeout);
+	else
+		command_print(CMD, "timeout: default");
+	command_print(CMD, "handshake: %s",
+		nvp_value2name(nvp_kitprog3_handshakes, kitprog3_acquire_options.handshake)->name);
+	command_print(CMD, "ap: %" PRIu8, kitprog3_acquire_options.ap);
+
+	return ERROR_OK;
+}
+
+COMMAND_HANDLER(cmsis_dap_handle_kitprog3_info_command)
+{
+	if (CMD_ARGC)
+		return ERROR_COMMAND_SYNTAX_ERROR;
+
+	int retval = cmsis_dap_kitprog3_check();
+	if (retval != ERROR_OK) {
+		command_print(CMD, "CMSIS-DAP adapter is not a KitProg3");
+		return retval;
+	}
+
+	uint8_t *command = cmsis_dap_handle->command;
+	uint8_t *resp = cmsis_dap_handle->response;
+
+	command[0] = CMD_KITPROG3_INFO;
+	retval = cmsis_dap_xfer(cmsis_dap_handle, 1, 12);
+	if (retval != ERROR_OK)
+		return retval;
+
+	command_print(CMD, "firmware: %" PRIu8 ".%" PRIu8 ".%" PRIu16,
+		resp[2], resp[4], le_to_h_u16(&resp[10]));
+	command_print(CMD, "hardware ID: 0x%02" PRIx8, resp[6]);
+	command_print(CMD, "protocol: %" PRIu8 ".%" PRIu8, resp[8], resp[9]);
+
+	command[0] = CMD_KITPROG3_CAPS;
+	retval = cmsis_dap_xfer(cmsis_dap_handle, 1, 15);
+	if (retval != ERROR_OK)
+		return retval;
+	if (resp[1] != KITPROG3_STAT_SUCCESS) {
+		command_print(CMD, "KitProg3 capabilities read failed");
+		return ERROR_FAIL;
+	}
+
+	uint8_t caps = resp[2];
+	command_print(CMD, "target voltage measurement: %s",
+		(caps & KITPROG3_CAPS_VOLTAGE_MEAS) ? "yes" : "no");
+	command_print(CMD, "target power switch: %s",
+		(caps & KITPROG3_CAPS_POWER_SWITCH) ? "yes" : "no");
+	command_print(CMD, "adjustable target voltage: %s",
+		(resp[14] & KITPROG3_CAPS_VOLTAGES_MASK) ? "yes" : "no");
+	command_print(CMD, "bridges:%s%s%s",
+		(caps & KITPROG3_CAPS_I2C) ? " I2C" : "",
+		(caps & KITPROG3_CAPS_SPI) ? " SPI" : "",
+		(caps & KITPROG3_CAPS_GPIO) ? " GPIO" : "");
+
+	return ERROR_OK;
+}
+
 COMMAND_HANDLER(cmsis_dap_handle_kitprog3_acquire_command)
 {
 	const struct nvp *target = nvp_name2value(nvp_kitprog3_acquire_targets, "auto");
@@ -2467,6 +2625,12 @@ COMMAND_HANDLER(cmsis_dap_handle_kitprog3_acquire_command)
 	int retval = cmsis_dap_kitprog3_check();
 	if (retval != ERROR_OK) {
 		command_print(CMD, "CMSIS-DAP adapter is not a KitProg3");
+		return retval;
+	}
+
+	retval = cmsis_dap_kitprog3_send_acquire_options();
+	if (retval != ERROR_OK) {
+		command_print(CMD, "KitProg3 rejected the acquire options");
 		return retval;
 	}
 
@@ -2589,6 +2753,22 @@ COMMAND_HANDLER(cmsis_dap_handle_kitprog3_power_command)
 }
 
 static const struct command_registration cmsis_dap_kitprog3_subcommand_handlers[] = {
+	{
+		.name = "info",
+		.handler = &cmsis_dap_handle_kitprog3_info_command,
+		.mode = COMMAND_EXEC,
+		.help = "show KitProg3 firmware version and capabilities",
+		.usage = "",
+	},
+	{
+		.name = "acquire_config",
+		.handler = &cmsis_dap_handle_kitprog3_acquire_config_command,
+		.mode = COMMAND_ANY,
+		.help = "set or show options for the KitProg3 acquire sequence. "
+			"A timeout of 0 selects the firmware default.",
+		.usage = "[timeout seconds] [handshake (default|line_reset|no_dormant|dormant_short|dormant_full)] "
+			"[ap number]",
+	},
 	{
 		.name = "acquire",
 		.handler = &cmsis_dap_handle_kitprog3_acquire_command,
