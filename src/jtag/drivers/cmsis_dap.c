@@ -217,10 +217,12 @@ static bool cmsis_dap_quirk_mode;  /* enable expensive workarounds */
 
 /* Infineon (Cypress) KitProg3 / MiniProg4 */
 #define CMD_KITPROG3_INFO            0x80
+#define CMD_KITPROG3_LED             0x83
 #define CMD_KITPROG3_POWER           0x84
 #define CMD_KITPROG3_ACQUIRE         0x85
 #define CMD_KITPROG3_CAPS            0x90
 #define CMD_KITPROG3_ACQUIRE_OPTION  0x91
+#define CMD_KITPROG3_BRIDGE          0x94
 
 #define KITPROG3_STAT_SUCCESS        0x00
 #define KITPROG3_STAT_WAIT           0x01
@@ -244,6 +246,9 @@ static bool cmsis_dap_quirk_mode;  /* enable expensive workarounds */
 #define KITPROG3_ACQUIRE_OPT_HANDSHAKE  0x01
 #define KITPROG3_ACQUIRE_OPT_AP         0x02
 #define KITPROG3_ACQUIRE_TIMEOUT_MAX    30
+
+#define KITPROG3_BRIDGE_ENABLE       0x00
+#define KITPROG3_BRIDGE_DISABLE      0x01
 
 static const char * const info_caps_str[INFO_CAPS__NUM_CAPS] = {
 	"SWD supported",
@@ -2752,6 +2757,82 @@ COMMAND_HANDLER(cmsis_dap_handle_kitprog3_power_command)
 	return ERROR_OK;
 }
 
+static const struct nvp nvp_kitprog3_led_states[] = {
+	{ .name = "ready",       .value = 0x00 },
+	{ .name = "programming", .value = 0x01 },
+	{ .name = "success",     .value = 0x02 },
+	{ .name = "error",       .value = 0x03 },
+	{ .name = NULL,          .value = -1 },
+};
+
+COMMAND_HANDLER(cmsis_dap_handle_kitprog3_led_command)
+{
+	if (CMD_ARGC != 1)
+		return ERROR_COMMAND_SYNTAX_ERROR;
+
+	const struct nvp *state = nvp_name2value(nvp_kitprog3_led_states, CMD_ARGV[0]);
+	if (!state->name) {
+		nvp_unknown_command_print(CMD, nvp_kitprog3_led_states, NULL, CMD_ARGV[0]);
+		return ERROR_COMMAND_ARGUMENT_INVALID;
+	}
+
+	int retval = cmsis_dap_kitprog3_check();
+	if (retval != ERROR_OK) {
+		command_print(CMD, "CMSIS-DAP adapter is not a KitProg3");
+		return retval;
+	}
+
+	uint8_t *command = cmsis_dap_handle->command;
+	command[0] = CMD_KITPROG3_LED;
+	command[1] = state->value;
+
+	retval = cmsis_dap_xfer(cmsis_dap_handle, 2, 2);
+	if (retval != ERROR_OK)
+		return retval;
+
+	if (cmsis_dap_handle->response[1] != KITPROG3_STAT_SUCCESS) {
+		command_print(CMD, "KitProg3 rejected LED state %s", state->name);
+		return ERROR_FAIL;
+	}
+
+	return ERROR_OK;
+}
+
+COMMAND_HANDLER(cmsis_dap_handle_kitprog3_bridge_command)
+{
+	if (CMD_ARGC != 1)
+		return ERROR_COMMAND_SYNTAX_ERROR;
+
+	bool enable;
+	COMMAND_PARSE_ON_OFF(CMD_ARGV[0], enable);
+
+	int retval = cmsis_dap_kitprog3_check();
+	if (retval != ERROR_OK) {
+		command_print(CMD, "CMSIS-DAP adapter is not a KitProg3");
+		return retval;
+	}
+
+	uint8_t *command = cmsis_dap_handle->command;
+	command[0] = CMD_KITPROG3_BRIDGE;
+	command[1] = enable ? KITPROG3_BRIDGE_ENABLE : KITPROG3_BRIDGE_DISABLE;
+
+	/* Firmware before 2.81 does not know this command */
+	retval = cmsis_dap_xfer(cmsis_dap_handle, 2, 2);
+	if (retval == ERROR_NOT_IMPLEMENTED) {
+		command_print(CMD, "this KitProg3 firmware cannot switch its bridges");
+		return retval;
+	}
+	if (retval != ERROR_OK)
+		return retval;
+
+	if (cmsis_dap_handle->response[1] != KITPROG3_STAT_SUCCESS) {
+		command_print(CMD, "KitProg3 bridge %s failed", CMD_ARGV[0]);
+		return ERROR_FAIL;
+	}
+
+	return ERROR_OK;
+}
+
 static const struct command_registration cmsis_dap_kitprog3_subcommand_handlers[] = {
 	{
 		.name = "info",
@@ -2783,6 +2864,20 @@ static const struct command_registration cmsis_dap_kitprog3_subcommand_handlers[
 		.mode = COMMAND_EXEC,
 		.help = "control or show target power supplied by the KitProg3",
 		.usage = "[on|off|millivolts]",
+	},
+	{
+		.name = "led",
+		.handler = &cmsis_dap_handle_kitprog3_led_command,
+		.mode = COMMAND_EXEC,
+		.help = "set the KitProg3 status LED",
+		.usage = "(ready|programming|success|error)",
+	},
+	{
+		.name = "bridge",
+		.handler = &cmsis_dap_handle_kitprog3_bridge_command,
+		.mode = COMMAND_EXEC,
+		.help = "enable or disable the KitProg3 USB-I2C/SPI and USB-UART bridges",
+		.usage = "(on|off)",
 	},
 	COMMAND_REGISTRATION_DONE
 };

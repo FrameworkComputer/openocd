@@ -2850,6 +2850,20 @@ millivolts if the kit supports a variable supply. Not all kits have a
 switchable target supply; on those, switching fails. A MiniProg4 refuses to
 power a target that is already powered externally; a KitProg3 does not check.
 @end deffn
+
+@deffn {Command} {cmsis-dap kitprog3 led} (@option{ready}|@option{programming}|@option{success}|@option{error})
+Infineon (Cypress) KitProg3 and MiniProg4 adapters only. Set the adapter's
+status LED indication.
+@end deffn
+
+@deffn {Command} {cmsis-dap kitprog3 bridge} (@option{on}|@option{off})
+Infineon (Cypress) KitProg3 and MiniProg4 adapters only. Disable or re-enable
+the adapter's USB-I2C/SPI and USB-UART bridges. While they are off, the
+adapter only serves CMSIS-DAP requests, which speeds up large memory transfers
+such as @command{dump_image} or @command{load_image}. Data the host sends to a
+bridge in the meantime is held back and delivered once the bridges are on
+again. Requires KitProg3 firmware 2.81 or newer.
+@end deffn
 @end deffn
 
 @deffn {Interface Driver} {dummy}
